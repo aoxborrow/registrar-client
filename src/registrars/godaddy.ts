@@ -15,6 +15,7 @@ import type {
   RegistrarOptions,
   RequestOptions,
   SetPrivacyOptions,
+  RenewalQuote,
   TldPricing,
   TransferDomainInput,
   TransferOut,
@@ -332,6 +333,7 @@ export class GoDaddyRegistrar extends BaseRegistrar {
   // endpoint (DS records go through the generic DNS API), and there's no
   // glue-record, email, or push-webhook API.
   static readonly extendedFeatures: readonly RegistrarFeature[] = [
+    Feature.GetRenewalQuote,
     Feature.GetAuthCode,
     Feature.GetDomainForwarding,
     Feature.SetDomainForwarding,
@@ -488,6 +490,33 @@ export class GoDaddyRegistrar extends BaseRegistrar {
     return domain.nameservers;
   }
 
+  /** Production PAT only. This request never executes the renewal. */
+  override async getRenewalQuote(domain: string, opts?: RequestOptions): Promise<RenewalQuote> {
+    if (!this.useV3)
+      throw new NotImplementedError('GoDaddy renewal quotes require a production PAT');
+    const ascii = quoteDomain(domain);
+    const result = await this.http.request<{ domain?: string; period?: number; price?: GdV3Money }>(
+      {
+        ...opts,
+        method: 'POST',
+        path: '/v3/domains/renewal-quotes',
+        body: { domain: ascii, period: 1 },
+        safeErrorDetails: quoteErrorDetails,
+      }
+    );
+    if (
+      typeof result?.domain !== 'string' ||
+      result.domain.toLowerCase() !== ascii ||
+      result.period !== 1
+    ) {
+      throw new ParsingError('Unexpected GoDaddy renewal domain or term');
+    }
+    const renewal = moneyToMajor(result.price);
+    if (renewal == null || !result.price?.currencyCode)
+      throw new ParsingError('Missing GoDaddy renewal price');
+    return { domain: ascii, period: 1, renewal, currency: result.price.currencyCode };
+  }
+
   override async checkAvailability(
     domainNames: string[],
     opts?: RequestOptions
@@ -535,8 +564,7 @@ export class GoDaddyRegistrar extends BaseRegistrar {
    * returned inline with an availability check. So `getPricing` requires a full
    * domain (e.g. "example.com"), checks its availability, and reports the
    * registration price. A bare TLD throws, since GoDaddy can't price a TLD
-   * without a specific name. Only `registration` is known here (GoDaddy's
-   * availability response carries no separate renewal/transfer price).
+   * without a specific name. v3 may also include an annual renewal estimate.
    */
   override async getPricing(tldOrDomain: string, opts?: RequestOptions): Promise<TldPricing> {
     if (!tldOrDomain.includes('.')) {
@@ -1487,6 +1515,46 @@ function fqdnToHost(fqdn: string, domain: string): string {
   if (fqdn === domain) return '@';
   const suffix = `.${domain}`;
   return fqdn.endsWith(suffix) ? fqdn.slice(0, -suffix.length) : fqdn;
+}
+
+function quoteDomain(input: string): string {
+  const name = input.trim().replace(/\.$/, '');
+  if (/^[\p{L}\p{M}\p{N}.-]+$/u.test(name)) {
+    try {
+      const ascii = new URL('https://' + name).hostname;
+      if (
+        ascii.length <= 253 &&
+        ascii.includes('.') &&
+        !/\.\d+$/.test(ascii) &&
+        ascii.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+      )
+        return ascii;
+    } catch {
+      /* no raw URL in errors */
+    }
+  }
+  throw new ConfigurationError('Invalid domain for GoDaddy renewal quote');
+}
+
+async function quoteErrorDetails(response: Response) {
+  const id = response.headers.get('x-request-id');
+  const requestId = id && /^[a-z0-9-]{1,64}$/i.test(id) ? id : undefined;
+  const code = (v: unknown) =>
+    typeof v === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(v) ? v : undefined;
+  try {
+    const data = (await response.json()) as {
+      code?: string;
+      issue?: string;
+      fields?: { issue?: string }[];
+    };
+    return {
+      requestId,
+      providerCode: code(data.code),
+      issue: code(data.fields?.[0]?.issue ?? data.issue),
+    };
+  } catch {
+    return { requestId };
+  }
 }
 
 // --- v3 helpers ------------------------------------------------------------

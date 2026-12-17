@@ -428,6 +428,8 @@ export interface Registrar {
 
   // look up pricing for a TLD (or a specific domain)
   getPricing(tldOrDomain: string, opts?: RequestOptions): Promise<TldPricing>;
+  /** Read a one-year quote for a domain held by this account. */
+  getRenewalQuote(domain: string, opts?: RequestOptions): Promise<RenewalQuote>;
 
   // register a new domain
   registerDomain(
@@ -569,4 +571,12 @@ export interface RegistrarConstructor {
   readonly extendedFeatures: readonly RegistrarFeature[];
   // the full capability set: the core contract plus `extendedFeatures`
   readonly features: readonly RegistrarFeature[];
+}
+
+/** One year in major currency units. No execution token is exposed. */
+export interface RenewalQuote {
+  domain: string;
+  period: 1;
+  renewal: number;
+  currency: string;
 }

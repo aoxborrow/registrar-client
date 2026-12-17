@@ -47,6 +47,7 @@ export const Feature = {
   SetDnsRecords: 'setDnsRecords', // write DNS records
 
   // --- extended (opt-in; declared per provider) ---
+  GetRenewalQuote: 'getRenewalQuote', // owned, one year, read-only
   GetAuthCode: 'getAuthCode', // retrieve transfer auth/EPP code (transfer out)
   GetTransferOut: 'getTransferOut', // read an outbound transfer another registrar requested
   ApproveTransferOut: 'approveTransferOut', // release a pending outbound transfer now
@@ -88,6 +89,7 @@ export const CORE_FEATURES = [
 // Every feature that is not part of the core contract. A provider opts into any
 // of these via its static `extendedFeatures`.
 export const EXTENDED_FEATURES = [
+  Feature.GetRenewalQuote,
   Feature.GetAuthCode,
   Feature.GetTransferOut,
   Feature.ApproveTransferOut,
@@ -130,6 +132,7 @@ export const FEATURE_CALLS: Record<
   listDomains: { intent: 'read', optsIndex: 0 },
   getDomain: { intent: 'read', optsIndex: 1 },
   checkAvailability: { intent: 'read', optsIndex: 1 },
+  getRenewalQuote: { intent: 'read', optsIndex: 1 },
   getPricing: { intent: 'read', optsIndex: 1 },
   registerDomain: { intent: 'write', optsIndex: 2 },
   renewDomain: { intent: 'write', optsIndex: 2 },

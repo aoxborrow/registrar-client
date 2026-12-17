@@ -24,6 +24,7 @@ import type {
   RegistrarOptions,
   RequestOptions,
   SetPrivacyOptions,
+  RenewalQuote,
   TldPricing,
   TransferDomainInput,
   TransferOut,
@@ -228,6 +229,10 @@ export abstract class BaseRegistrar implements Registrar {
 
   checkAvailability(_domainNames: string[], _opts?: RequestOptions): Promise<DomainAvailability[]> {
     return this.notImplemented('checkAvailability');
+  }
+
+  getRenewalQuote(_domain: string, _opts?: RequestOptions): Promise<RenewalQuote> {
+    return this.notImplemented('getRenewalQuote');
   }
 
   getPricing(_tldOrDomain: string, _opts?: RequestOptions): Promise<TldPricing> {

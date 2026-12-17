@@ -13,6 +13,7 @@ import type {
   RegisterDomainInput,
   RequestOptions,
   SetPrivacyOptions,
+  RenewalQuote,
   TldPricing,
   TransferDomainInput,
 } from './types';
@@ -85,6 +86,10 @@ export class RegistrarClient {
 
   checkAvailability(domainNames: string[], opts?: RequestOptions): Promise<DomainAvailability[]> {
     return this.provider.checkAvailability(domainNames.map(normalizeDomain), opts);
+  }
+
+  getRenewalQuote(domain: string, opts?: RequestOptions): Promise<RenewalQuote> {
+    return this.provider.getRenewalQuote(normalizeDomain(domain), opts);
   }
 
   getPricing(tldOrDomain: string, opts?: RequestOptions): Promise<TldPricing> {
