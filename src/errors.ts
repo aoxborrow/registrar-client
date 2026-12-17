@@ -43,6 +43,8 @@ export class RegistrarError extends Error {
   public status: number;
   // optional machine-readable code from the underlying registrar API
   public providerCode?: string;
+  public requestId?: string;
+  public issue?: string;
 
   constructor(message: string) {
     super(message);

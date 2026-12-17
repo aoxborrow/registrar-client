@@ -6,14 +6,24 @@
 
 GoDaddy exposes domain search, registration, DNS, contact, privacy, forwarding, and transfer management through a REST API spanning three concurrent version namespaces (v1 account-scoped, v2 v1+async operations, v3 quote-execute discovery/registration). Base URL is `https://api.godaddy.com`; docs also reference a separate OTE (test) environment at `https://api.ote-godaddy.com` for the classic/v1-v2 API surface, though GoDaddy's newest (2026) developer-platform docs describe production as the only environment for the new v3 API ("no local dev server — all requests go to production"), so OTE availability may now be limited to the legacy v1/v2 surface — treat this as ambiguous and verify per-version at implementation time.
 
+## Owned renewal quotes
+
+`getRenewalQuote(domain, opts?)` requires a production PAT. It makes a
+[read-only quote request](https://developer.godaddy.com/en/docs/references/rest/domains/v3/quote-renewal)
+for one year. The result contains the ASCII domain, period, renewal amount in
+major units and currency. It discards the execution token. Active add-ons are
+included. Taxes and fees are excluded and dashboard checkout may differ.
+Key-only and sandbox clients report unsupported. Use `getPricing` for
+availability estimates. The separate `renewDomain` operation still uses v1.
+
 ## Implementation (2026-08-29): hybrid v3-first / v1-fallback
 
 The provider is a **hybrid** and resolves the OTE/v3 ambiguity above with live
 probes:
 
-- **v3 is discovery + registration + DNS + nameservers only** (14 operations
-  total). It has **no** endpoints for renew, transfer, auto-renew toggle,
-  lock/unlock, privacy, or contact updates — those live only in v1/v2. The v3
+- **v3 covers discovery, quotes, registration, DNS and nameservers**.
+  The adapter uses v1/v2 for transfer, auto-renew toggle,
+  lock/unlock, privacy and contact updates. The v3
   `Domain` record exposes `autoRenew`/`privacy`/`transferLock` read-only,
   settable only at registration.
 - **OTE serves v1/v2 only — not v3.** `GET https://api.ote-godaddy.com/v3/...`
@@ -24,8 +34,8 @@ probes:
   GET 200, PATCH 204).
 
 **Routing** (`useV3` in `src/registrars/godaddy.ts`): v3 is used only in
-production **with a PAT**. With an sso-key, or against OTE/sandbox, every call
-falls back to v1. Management ops are always v1. The base URL is the host root
+production **with a PAT**. With an sso-key, or against OTE/sandbox, calls with legacy equivalents
+fall back to v1. Management ops are always v1. The base URL is the host root
 (`https://api.godaddy.com` / `https://api.ote-godaddy.com`) and each call is
 version-qualified (`/v3/domains/...` or `/v1/domains/...`).
 
@@ -109,7 +119,7 @@ Two auth schemes coexist: the legacy `sso-key {API_KEY}:{API_SECRET}` header (us
 | Check domain availability                   | ✓       | `GET /v3/domains/check-availability` (or legacy `GET /v1/domains/available`); returns pricing options.                                                                                                                                                                                                                                                                                                                                                                        |
 | Get domain/TLD pricing                      | ✓       | Returned inline with availability check; v3 quote flow (`POST /v3/domains/registration-quotes`) price-locks via `quoteToken`.                                                                                                                                                                                                                                                                                                                                                 |
 | Register a new domain                       | ✓       | v3 quote-then-execute: `POST /v3/domains/registration-quotes` → `POST /v3/domains/registrations` (async, poll `GET /v3/domains/operations/{operationId}`); legacy `POST /v1/domains/purchase`.                                                                                                                                                                                                                                                                                |
-| Renew a domain                              | ✓       | v1/v2 endpoint (`POST /v1/domains/{domain}/renew`); stated as remaining on v1/v2, out of scope for v3.                                                                                                                                                                                                                                                                                                                                                                        |
+| Renew a domain                              | ✓       | v1/v2 endpoint (`POST /v1/domains/{domain}/renew`).                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Auto-renew toggle                           | ✓       | Managed via domain settings update on `PATCH /v1/domains/{domain}`.                                                                                                                                                                                                                                                                                                                                                                                                           |
 | Transfer domain in                          | ✓       | v1/v2 `POST /v1/domains/{domain}/transfer` (inbound transfer initiation).                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Transfer out / get auth/EPP code            | ✓       | `getAuthCode` reads the `authCode` field on `GET /v1/domains/{domain}` (transfers stay on v1). Returned synchronously; live-verified 2026-08-29.                                                                                                                                                                                                                                                                                                                              |

@@ -41,6 +41,10 @@ export const REST_SAFE_METHODS: readonly string[] = ['GET', 'HEAD'];
 
 // options for a single request
 export interface RequestConfig {
+  // Sensitive responses must not enter generic HTTP, network or parser diagnostics.
+  safeErrorDetails?: (
+    response: Response
+  ) => Promise<Pick<RegistrarError, 'providerCode' | 'issue' | 'requestId'>>;
   method?: string;
   // path appended to baseUrl, or an absolute URL
   path: string;
@@ -76,6 +80,7 @@ export class HttpClient {
       try {
         return JSON.parse(text) as T;
       } catch (error) {
+        if (req.safeErrorDetails) throw new ParsingError('Invalid JSON response');
         throw new ParsingError(
           `Failed to parse JSON response from '${stripUrl(this.buildUrl(req))}': ${errorMessage(error)}`
         );
@@ -214,12 +219,21 @@ export class HttpClient {
           if (externalSignal?.aborted) throw new AbortError('Request was aborted');
           throw new TimeoutError(`Request to '${shown}' timed out after ${timeout}ms`);
         }
-        throw new ConnectionError(`Failed to reach '${shown}': ${errorMessage(error)}`, {
-          notSent: wasNotSent(error),
-        });
+        throw new ConnectionError(
+          `Failed to reach '${shown}'${req.safeErrorDetails ? '' : ': ' + errorMessage(error)}`,
+          {
+            notSent: wasNotSent(error),
+          }
+        );
       }
 
       if (!response.ok) {
+        if (req.safeErrorDetails) {
+          const details = await req.safeErrorDetails(response);
+          const empty = new Response(null, { status: response.status, headers: response.headers });
+          const error = await this.toStatusError(empty, shown);
+          throw Object.assign(error, details, { status: response.status });
+        }
         throw await this.toStatusError(response, shown);
       }
 
@@ -238,7 +252,7 @@ export class HttpClient {
           throw new TimeoutError(`Response from '${shown}' timed out after ${timeout}ms`);
         }
         throw new ConnectionError(
-          `Connection to '${shown}' was lost while reading the response: ${errorMessage(error)}`
+          `Connection to '${shown}' was lost while reading the response${req.safeErrorDetails ? '' : ': ' + errorMessage(error)}`
         );
       }
     } finally {

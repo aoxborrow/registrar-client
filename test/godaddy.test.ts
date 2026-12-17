@@ -967,3 +967,174 @@ describe('GoDaddy v3 provider (production + PAT)', () => {
     ).rejects.toBeInstanceOf(ConsentRequiredError);
   });
 });
+
+describe('v3 annual pricing', () => {
+  it('marks premium samples so callers can exclude them from extension rates', async () => {
+    const gd = godaddyV3();
+    stubHttp(gd, () => ({
+      items: [
+        {
+          inventory: 'REGISTRY_PREMIUM',
+          prices: [{ period: 1, price: { currencyCode: 'USD', value: 8800 } }],
+        },
+      ],
+    }));
+    expect(await gd.getPricing('example.io')).toMatchObject({ premium: true, registration: 88 });
+  });
+  it.each([
+    ['USD', 11.59],
+    ['JPY', 1159],
+    ['KWD', 1.159],
+  ] as const)('scales %s minor units', async (currencyCode, expected) => {
+    const gd = godaddyV3();
+    const price = { currencyCode, value: 1159 };
+    stubHttp(gd, () => ({
+      items: [{ domain: 'example.com', prices: [{ period: 1, price, renewalPrice: price }] }],
+    }));
+    expect(await gd.getPricing('example.com')).toMatchObject({
+      currency: currencyCode,
+      registration: expected,
+      renewal: expected,
+    });
+    expect((await gd.checkAvailability(['example.com']))[0].price).toBe(expected);
+  });
+  it.each([
+    { period: 1, price: { value: 1 } },
+    { period: 1, price: { currencyCode: 'ZZZ', value: 1 } },
+    {
+      period: 1,
+      price: { currencyCode: 'JPY', value: 1 },
+      renewalPrice: { currencyCode: 'USD', value: 2 },
+    },
+    { period: 2, renewalPrice: { currencyCode: 'USD', value: 2 } },
+  ])('rejects ambiguous annual amounts %#', async term => {
+    const gd = godaddyV3();
+    stubHttp(gd, () => ({ items: [{ domain: 'example.com', prices: [term] }] }));
+    await expect(gd.getPricing('example.com')).rejects.toThrow();
+  });
+});
+
+describe('owned renewal quote', () => {
+  const quote = {
+    domain: 'xn--bcher-kva.example',
+    period: 1,
+    price: { currencyCode: 'USD', value: 1159 },
+    quoteToken: 'never-echo',
+  };
+  it.each([
+    ['USD', 11.59],
+    ['JPY', 1159],
+    ['KWD', 1.159],
+  ] as const)('reads one %s quote without exposing the token', async (currency, renewal) => {
+    const gd = godaddyV3();
+    const calls = stubHttp(gd, () => ({
+      ...quote,
+      price: { ...quote.price, currencyCode: currency },
+    }));
+    expect(await gd.getRenewalQuote('BÜCHER.example.', { retries: 0, timeout: 15000 })).toEqual({
+      domain: quote.domain,
+      period: 1,
+      renewal,
+      currency,
+    });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      method: 'POST',
+      path: '/v3/domains/renewal-quotes',
+      timeout: 15000,
+      retries: 0,
+      call: { intent: 'read', feature: 'getRenewalQuote' },
+    });
+    expect(calls[0].body).toEqual({ domain: quote.domain, period: 1 });
+  });
+  it('does not fall back to key auth or sandbox', async () => {
+    for (const gd of [
+      godaddy(),
+      createRegistrar('godaddy', { apiToken: 't' }, { environment: 'sandbox' }),
+    ]) {
+      const calls = stubHttp(gd, () => quote);
+      await expect(gd.getRenewalQuote(quote.domain)).rejects.toBeInstanceOf(NotImplementedError);
+      expect(calls).toHaveLength(0);
+    }
+  });
+  it.each([
+    { domain: 'other.example' },
+    { period: 2 },
+    { price: { value: 1159 } },
+    { price: null },
+    ...[-1, 0.1, Number.MAX_SAFE_INTEGER + 1, '1159'].map(value => ({
+      price: { value, currencyCode: 'USD' },
+    })),
+  ])('rejects invalid result %#', async change => {
+    const gd = godaddyV3();
+    stubHttp(gd, () => ({ ...quote, ...change }));
+    await expect(gd.getRenewalQuote(quote.domain)).rejects.toThrow(/GoDaddy/);
+  });
+  it.each([
+    [401, undefined],
+    [403, 'FORBIDDEN'],
+    [404, 'NOT_FOUND'],
+    [422, 'UNSUPPORTED_TLD'],
+    [422, 'TOO_EARLY'],
+    [422, 'NOT_RENEWABLE'],
+    [429, 'RATE_LIMITED'],
+    [503, 'UNAVAILABLE'],
+    [200, 'MALFORMED'],
+  ] as const)('sanitizes %s %s', async (status, issue) => {
+    const transport = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        status === 401
+          ? null
+          : status === 200
+            ? 'never-echo'
+            : JSON.stringify({
+                code: 'ERROR',
+                fields: [{ issue }],
+                quoteToken: quote.quoteToken,
+              }),
+        { status, headers: { 'x-request-id': 'test-123' } }
+      )
+    );
+    try {
+      const result = await godaddyV3()
+        .getRenewalQuote(quote.domain, { retries: status >= 400 && status < 429 ? 2 : 0 })
+        .catch((e: unknown) => e);
+      expect(result).toBeInstanceOf(RegistrarError);
+      expect(String(result) + JSON.stringify(result)).not.toContain('never-echo');
+      if (status !== 200)
+        expect(result).toMatchObject({
+          status,
+          requestId: 'test-123',
+          ...(issue ? { providerCode: 'ERROR', issue } : {}),
+        });
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(transport.mock.calls[0][0]).toBe('https://api.godaddy.com/v3/domains/renewal-quotes');
+    } finally {
+      transport.mockRestore();
+    }
+  });
+  it('honors timeout and cancellation', async () => {
+    const transport = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(
+        (_input, init) =>
+          new Promise((_resolve, reject) =>
+            init?.signal?.addEventListener('abort', () =>
+              reject(new DOMException('aborted', 'AbortError'))
+            )
+          )
+      );
+    try {
+      const gd = godaddyV3();
+      await expect(
+        gd.getRenewalQuote(quote.domain, { timeout: 5, retries: 0 })
+      ).rejects.toMatchObject({ status: 408 });
+      await expect(
+        gd.getRenewalQuote(quote.domain, { signal: AbortSignal.abort() })
+      ).rejects.toThrow(/abort/i);
+      expect(transport).toHaveBeenCalledTimes(1);
+    } finally {
+      transport.mockRestore();
+    }
+  });
+});

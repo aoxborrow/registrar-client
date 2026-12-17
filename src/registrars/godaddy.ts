@@ -15,6 +15,7 @@ import type {
   RegistrarOptions,
   RequestOptions,
   SetPrivacyOptions,
+  RenewalQuote,
   TldPricing,
   TransferDomainInput,
   TransferOut,
@@ -23,6 +24,7 @@ import type {
 import { REST_SAFE_METHODS } from '../http';
 import { createDomain, filterDomains, parseDate, settableForwards } from '../utils';
 import {
+  ParsingError,
   ConfigurationError,
   ConsentRequiredError,
   NotFoundError,
@@ -331,6 +333,7 @@ export class GoDaddyRegistrar extends BaseRegistrar {
   // endpoint (DS records go through the generic DNS API), and there's no
   // glue-record, email, or push-webhook API.
   static readonly extendedFeatures: readonly RegistrarFeature[] = [
+    Feature.GetRenewalQuote,
     Feature.GetAuthCode,
     Feature.GetDomainForwarding,
     Feature.SetDomainForwarding,
@@ -487,6 +490,33 @@ export class GoDaddyRegistrar extends BaseRegistrar {
     return domain.nameservers;
   }
 
+  /** Production PAT only. This request never executes the renewal. */
+  override async getRenewalQuote(domain: string, opts?: RequestOptions): Promise<RenewalQuote> {
+    if (!this.useV3)
+      throw new NotImplementedError('GoDaddy renewal quotes require a production PAT');
+    const ascii = quoteDomain(domain);
+    const result = await this.http.request<{ domain?: string; period?: number; price?: GdV3Money }>(
+      {
+        ...opts,
+        method: 'POST',
+        path: '/v3/domains/renewal-quotes',
+        body: { domain: ascii, period: 1 },
+        safeErrorDetails: quoteErrorDetails,
+      }
+    );
+    if (
+      typeof result?.domain !== 'string' ||
+      result.domain.toLowerCase() !== ascii ||
+      result.period !== 1
+    ) {
+      throw new ParsingError('Unexpected GoDaddy renewal domain or term');
+    }
+    const renewal = moneyToMajor(result.price);
+    if (renewal == null || !result.price?.currencyCode)
+      throw new ParsingError('Missing GoDaddy renewal price');
+    return { domain: ascii, period: 1, renewal, currency: result.price.currencyCode };
+  }
+
   override async checkAvailability(
     domainNames: string[],
     opts?: RequestOptions
@@ -534,8 +564,7 @@ export class GoDaddyRegistrar extends BaseRegistrar {
    * returned inline with an availability check. So `getPricing` requires a full
    * domain (e.g. "example.com"), checks its availability, and reports the
    * registration price. A bare TLD throws, since GoDaddy can't price a TLD
-   * without a specific name. Only `registration` is known here (GoDaddy's
-   * availability response carries no separate renewal/transfer price).
+   * without a specific name. v3 may also include an annual renewal estimate.
    */
   override async getPricing(tldOrDomain: string, opts?: RequestOptions): Promise<TldPricing> {
     if (!tldOrDomain.includes('.')) {
@@ -553,10 +582,18 @@ export class GoDaddyRegistrar extends BaseRegistrar {
         body: { domains: [tldOrDomain] },
         ...opts,
       });
-      const term = pickTerm(res.items?.[0]?.prices);
+      const term = res.items?.[0]?.prices?.find(p => p.period === 1);
+      const currency = term?.price?.currencyCode ?? term?.renewalPrice?.currencyCode;
+      if (
+        !currency ||
+        (term?.price && term.renewalPrice && term.renewalPrice.currencyCode !== currency)
+      ) {
+        throw new ParsingError('Missing or conflicting GoDaddy annual pricing currency');
+      }
       return {
         tld,
-        currency: term?.price?.currencyCode ?? 'USD',
+        currency,
+        ...(isPremiumInventory(res.items?.[0]?.inventory) ? { premium: true } : {}),
         registration: moneyToMajor(term?.price),
         renewal: moneyToMajor(term?.renewalPrice),
       };
@@ -1481,6 +1518,46 @@ function fqdnToHost(fqdn: string, domain: string): string {
   return fqdn.endsWith(suffix) ? fqdn.slice(0, -suffix.length) : fqdn;
 }
 
+function quoteDomain(input: string): string {
+  const name = input.trim().replace(/\.$/, '');
+  if (/^[\p{L}\p{M}\p{N}.-]+$/u.test(name)) {
+    try {
+      const ascii = new URL('https://' + name).hostname;
+      if (
+        ascii.length <= 253 &&
+        ascii.includes('.') &&
+        !/\.\d+$/.test(ascii) &&
+        ascii.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
+      )
+        return ascii;
+    } catch {
+      /* no raw URL in errors */
+    }
+  }
+  throw new ConfigurationError('Invalid domain for GoDaddy renewal quote');
+}
+
+async function quoteErrorDetails(response: Response) {
+  const id = response.headers.get('x-request-id');
+  const requestId = id && /^[a-z0-9-]{1,64}$/i.test(id) ? id : undefined;
+  const code = (v: unknown) =>
+    typeof v === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(v) ? v : undefined;
+  try {
+    const data = (await response.json()) as {
+      code?: string;
+      issue?: string;
+      fields?: { issue?: string }[];
+    };
+    return {
+      requestId,
+      providerCode: code(data.code),
+      issue: code(data.fields?.[0]?.issue ?? data.issue),
+    };
+  } catch {
+    return { requestId };
+  }
+}
+
 // --- v3 helpers ------------------------------------------------------------
 
 // Pick the pricing term to report — prefer the 1-year term, else the first.
@@ -1497,12 +1574,28 @@ function isPremiumInventory(inventory?: string): boolean | undefined {
   return /PREMIUM/i.test(inventory);
 }
 
-// Convert v3 "Simple Money" (integer minor units) to major units. Assumes
-// 2-decimal currencies (USD/EUR/…); zero-decimal currencies like JPY would need
-// currency-aware scaling, but GoDaddy prices in USD by default.
+// Intl.NumberFormat accepts arbitrary three-letter codes and defaults unknown
+// codes to two decimals. Require a known currency before asking for its scale.
+const currencies = new Set(Intl.supportedValuesOf('currency'));
+
 function moneyToMajor(m?: GdV3Money): number | undefined {
-  if (!m || m.value == null) return undefined;
-  return m.value / 100;
+  if (m == null) return undefined;
+  const { currencyCode, value } = m;
+  if (
+    !currencyCode ||
+    !currencies.has(currencyCode) ||
+    value == null ||
+    !Number.isSafeInteger(value) ||
+    value < 0
+  ) {
+    throw new ParsingError('Invalid GoDaddy money');
+  }
+  const digits = new Intl.NumberFormat('en', {
+    style: 'currency',
+    currency: currencyCode,
+  }).resolvedOptions().maximumFractionDigits;
+  if (digits == null) throw new ParsingError('Unknown GoDaddy currency scale');
+  return value / 10 ** digits;
 }
 
 // map a v3 DNS record to the normalized DnsRecord shape

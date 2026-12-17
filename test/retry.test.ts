@@ -68,6 +68,7 @@ describe('feature classification', () => {
         'getDomain',
         'checkAvailability',
         'getPricing',
+        'getRenewalQuote',
         'getNameservers',
         'getContacts',
         'getDnsRecords',
