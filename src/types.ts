@@ -225,6 +225,8 @@ export interface DomainAvailability {
 // Pricing for a TLD (or a specific domain), in major currency units. Fields are
 // optional because not every registrar exposes all three price points.
 export interface TldPricing {
+  // A premium availability price applies only to the requested name.
+  premium?: boolean;
   // the TLD the prices apply to, without a leading dot, e.g. "com"
   tld: string;
   // ISO 4217 currency code, e.g. "USD"

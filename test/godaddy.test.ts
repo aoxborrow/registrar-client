@@ -969,6 +969,18 @@ describe('GoDaddy v3 provider (production + PAT)', () => {
 });
 
 describe('v3 annual pricing', () => {
+  it('marks premium samples so callers can exclude them from extension rates', async () => {
+    const gd = godaddyV3();
+    stubHttp(gd, () => ({
+      items: [
+        {
+          inventory: 'REGISTRY_PREMIUM',
+          prices: [{ period: 1, price: { currencyCode: 'USD', value: 8800 } }],
+        },
+      ],
+    }));
+    expect(await gd.getPricing('example.io')).toMatchObject({ premium: true, registration: 88 });
+  });
   it.each([
     ['USD', 11.59],
     ['JPY', 1159],

@@ -593,6 +593,7 @@ export class GoDaddyRegistrar extends BaseRegistrar {
       return {
         tld,
         currency,
+        ...(isPremiumInventory(res.items?.[0]?.inventory) ? { premium: true } : {}),
         registration: moneyToMajor(term?.price),
         renewal: moneyToMajor(term?.renewalPrice),
       };
