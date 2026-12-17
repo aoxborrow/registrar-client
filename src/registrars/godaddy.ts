@@ -23,6 +23,7 @@ import type {
 import { REST_SAFE_METHODS } from '../http';
 import { createDomain, filterDomains, parseDate, settableForwards } from '../utils';
 import {
+  ParsingError,
   ConfigurationError,
   ConsentRequiredError,
   NotFoundError,
@@ -553,10 +554,17 @@ export class GoDaddyRegistrar extends BaseRegistrar {
         body: { domains: [tldOrDomain] },
         ...opts,
       });
-      const term = pickTerm(res.items?.[0]?.prices);
+      const term = res.items?.[0]?.prices?.find(p => p.period === 1);
+      const currency = term?.price?.currencyCode ?? term?.renewalPrice?.currencyCode;
+      if (
+        !currency ||
+        (term?.price && term.renewalPrice && term.renewalPrice.currencyCode !== currency)
+      ) {
+        throw new ParsingError('Missing or conflicting GoDaddy annual pricing currency');
+      }
       return {
         tld,
-        currency: term?.price?.currencyCode ?? 'USD',
+        currency,
         registration: moneyToMajor(term?.price),
         renewal: moneyToMajor(term?.renewalPrice),
       };
@@ -1497,12 +1505,28 @@ function isPremiumInventory(inventory?: string): boolean | undefined {
   return /PREMIUM/i.test(inventory);
 }
 
-// Convert v3 "Simple Money" (integer minor units) to major units. Assumes
-// 2-decimal currencies (USD/EUR/…); zero-decimal currencies like JPY would need
-// currency-aware scaling, but GoDaddy prices in USD by default.
+// Intl.NumberFormat accepts arbitrary three-letter codes and defaults unknown
+// codes to two decimals. Require a known currency before asking for its scale.
+const currencies = new Set(Intl.supportedValuesOf('currency'));
+
 function moneyToMajor(m?: GdV3Money): number | undefined {
-  if (!m || m.value == null) return undefined;
-  return m.value / 100;
+  if (m == null) return undefined;
+  const { currencyCode, value } = m;
+  if (
+    !currencyCode ||
+    !currencies.has(currencyCode) ||
+    value == null ||
+    !Number.isSafeInteger(value) ||
+    value < 0
+  ) {
+    throw new ParsingError('Invalid GoDaddy money');
+  }
+  const digits = new Intl.NumberFormat('en', {
+    style: 'currency',
+    currency: currencyCode,
+  }).resolvedOptions().maximumFractionDigits;
+  if (digits == null) throw new ParsingError('Unknown GoDaddy currency scale');
+  return value / 10 ** digits;
 }
 
 // map a v3 DNS record to the normalized DnsRecord shape

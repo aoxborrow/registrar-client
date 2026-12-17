@@ -967,3 +967,37 @@ describe('GoDaddy v3 provider (production + PAT)', () => {
     ).rejects.toBeInstanceOf(ConsentRequiredError);
   });
 });
+
+describe('v3 annual pricing', () => {
+  it.each([
+    ['USD', 11.59],
+    ['JPY', 1159],
+    ['KWD', 1.159],
+  ] as const)('scales %s minor units', async (currencyCode, expected) => {
+    const gd = godaddyV3();
+    const price = { currencyCode, value: 1159 };
+    stubHttp(gd, () => ({
+      items: [{ domain: 'example.com', prices: [{ period: 1, price, renewalPrice: price }] }],
+    }));
+    expect(await gd.getPricing('example.com')).toMatchObject({
+      currency: currencyCode,
+      registration: expected,
+      renewal: expected,
+    });
+    expect((await gd.checkAvailability(['example.com']))[0].price).toBe(expected);
+  });
+  it.each([
+    { period: 1, price: { value: 1 } },
+    { period: 1, price: { currencyCode: 'ZZZ', value: 1 } },
+    {
+      period: 1,
+      price: { currencyCode: 'JPY', value: 1 },
+      renewalPrice: { currencyCode: 'USD', value: 2 },
+    },
+    { period: 2, renewalPrice: { currencyCode: 'USD', value: 2 } },
+  ])('rejects ambiguous annual amounts %#', async term => {
+    const gd = godaddyV3();
+    stubHttp(gd, () => ({ items: [{ domain: 'example.com', prices: [term] }] }));
+    await expect(gd.getPricing('example.com')).rejects.toThrow();
+  });
+});
